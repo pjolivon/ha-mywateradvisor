@@ -1,6 +1,6 @@
 # MyWaterAdvisor for Home Assistant
 
-[![HACS Custom][hacs-badge]][hacs-url]
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=pjolivon&repository=ha-mywateradvisor&category=integration)
 [![License: MIT][license-badge]][license-url]
 
 Custom Home Assistant integration for the **MyWaterAdvisor** customer portal
@@ -97,7 +97,5 @@ omitted, they apply to every configured MyWaterAdvisor account.
 
 [MIT](LICENSE)
 
-[hacs-badge]: https://img.shields.io/badge/HACS-Custom-orange.svg
-[hacs-url]: https://github.com/hacs/integration
 [license-badge]: https://img.shields.io/badge/license-MIT-blue.svg
 [license-url]: LICENSE
