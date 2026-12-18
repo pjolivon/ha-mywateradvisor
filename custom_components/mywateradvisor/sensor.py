@@ -165,6 +165,7 @@ class MyWaterAdvisorMeterSerialSensor(_MyWaterAdvisorEntity, SensorEntity):
     """The physical meter's serial number."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:identifier"
     _attr_name = "Serial Number"
 
@@ -183,6 +184,9 @@ class MyWaterAdvisorServiceAddressSensor(_MyWaterAdvisorEntity, SensorEntity):
     """The service address billed to this meter."""
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
+    # Address in state is readable by every HA user and lands in recorder
+    # history; opt-in only (Frenck's HACS review nit, PR #15920).
+    _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:map-marker"
     _attr_name = "Service Address"
 

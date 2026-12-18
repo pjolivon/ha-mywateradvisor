@@ -40,5 +40,12 @@ class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
     @property
     def extra_state_attributes(self) -> dict:
         alerts = (self.coordinator.data or {}).get("alerts") or []
-        leaks = [a for a in alerts if isinstance(a, dict) and "leak" in (a.get("alertTypeName") or "").lower()]
+        # Only type + time: raw portal records carry the service address and
+        # meter serial (Frenck's HACS review nit, PR #15920). Same shape as
+        # the Alerts Count sensor.
+        leaks = [
+            {"type": a.get("alertTypeName"), "time": a.get("alertTime")}
+            for a in alerts
+            if isinstance(a, dict) and "leak" in (a.get("alertTypeName") or "").lower()
+        ]
         return {"leak_alerts": leaks}
