@@ -94,6 +94,8 @@ async def _async_register_services(hass: HomeAssistant) -> None:
     async def handle_cancel_vacation(call: ServiceCall) -> None:
         vacation_id = call.data.get("vacation_id")
         for coordinator in _target_coordinators(hass, call):
+            if vacation_id is None:
+                await coordinator.async_wait_for_initial_details()
             target_id = vacation_id if vacation_id is not None else _find_current_vacation_id(coordinator)
             if target_id is None:
                 continue
@@ -140,13 +142,16 @@ async def _async_register_services(hass: HomeAssistant) -> None:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     stable_id = stable_entry_id(entry)
-    coordinator = MyWaterAdvisorCoordinator(hass, stable_id, entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD])
+    coordinator = MyWaterAdvisorCoordinator(
+        hass, entry, stable_id, entry.data[CONF_EMAIL], entry.data[CONF_PASSWORD]
+    )
     await coordinator.async_load()
     await coordinator.async_config_entry_first_refresh()
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await _async_register_services(hass)
+    coordinator.async_start_initial_details(entry)
     return True
 
 

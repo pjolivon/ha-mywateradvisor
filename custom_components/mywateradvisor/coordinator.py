@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
-
+from time import monotonic
 from typing import Any
+
 from homeassistant.components.recorder import get_instance
 from homeassistant.components.recorder.models import StatisticData, StatisticMeanType, StatisticMetaData
 from homeassistant.components.recorder.statistics import (
@@ -13,8 +15,9 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
     statistics_during_period,
 )
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import VOLUME, UnitOfVolume
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
@@ -126,10 +129,13 @@ def _parse_monthly_limit(raw) -> float | None:
 class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
     """Fetches hourly consumption and maintains running totals."""
 
-    def __init__(self, hass: HomeAssistant, entry_id: str, email: str, password: str) -> None:
-        super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=UPDATE_INTERVAL)
+    def __init__(
+        self, hass: HomeAssistant, entry: ConfigEntry, entry_id: str, email: str, password: str
+    ) -> None:
+        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=UPDATE_INTERVAL)
         self.client = MyWaterAdvisorClient(async_get_clientsession(hass), email, password)
         self._store = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry_id}")
+        self._initial_details_task: asyncio.Task[None] | None = None
         self._total = 0.0
         self._daily_total = 0.0
         self._daily_date: str | None = None
@@ -467,44 +473,73 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         )
         return volume_total
 
-    async def _fetch_optional(self, coro, label: str):
-        """Fetch a non-critical endpoint; log and return None instead of failing the update.
+    @callback
+    def async_start_initial_details(self, entry: ConfigEntry) -> None:
+        """Fetch optional data after the entity platforms have been set up."""
+        self._initial_details_task = entry.async_create_background_task(
+            self.hass,
+            self._async_load_initial_details(entry),
+            name=f"{DOMAIN} initial details",
+            eager_start=False,
+        )
 
-        An auth error is never "non-fatal" — re-raise it as ConfigEntryAuthFailed
-        (rather than the bare MyWaterAdvisorAuthError) so it reaches
-        DataUpdateCoordinator as a request to start the reauth flow no matter
-        which optional call surfaced it, not just the core fetch above.
-        """
+    async def async_wait_for_initial_details(self) -> None:
+        """Keep a regular refresh or vacation lookup from racing the initial fetch."""
+        if self._initial_details_task is not None:
+            await asyncio.shield(self._initial_details_task)
+
+    async def _async_load_initial_details(self, entry: ConfigEntry) -> None:
+        """Publish optional data without another hourly fetch or statistics import."""
         try:
-            return await coro
-        except MyWaterAdvisorAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
-        except MyWaterAdvisorError as err:
-            _LOGGER.debug("MyWaterAdvisor: %s fetch failed (non-fatal): %s", label, err)
-            return None
+            meter_id = await self.client.async_get_meter_id()
+            details = await self._async_fetch_details(meter_id, datetime.now(timezone.utc))
+        except ConfigEntryAuthFailed as err:
+            self.async_set_update_error(err)
+            entry.async_start_reauth_if_available(self.hass)
+        except Exception:
+            _LOGGER.exception("MyWaterAdvisor: initial optional data fetch failed")
+        else:
+            self.async_set_updated_data({**self.data, **details})
+        finally:
+            self._initial_details_task = None
 
-    async def _fetch_optional_parallel(self, *tasks: tuple[str, callable]) -> dict[str, Any]:
+    async def _fetch_optional_parallel(
+        self, *requests: tuple[str, Callable[[], Awaitable[Any]]]
+    ) -> dict[str, Any]:
         """Run multiple optional fetches concurrently.
 
         Each task is a (label, callable) pair. Auth errors from any task
         propagate immediately; all other errors are logged and the result
         for that label is None. Returns a {label: result} dict.
         """
-        async def _run_one(label: str, coro):
+        async def _run_one(label: str, fetch: Callable[[], Awaitable[Any]]) -> tuple[str, Any]:
+            started = monotonic()
             try:
-                return label, await coro
+                return label, await fetch()
             except MyWaterAdvisorAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except MyWaterAdvisorError as err:
                 _LOGGER.debug("MyWaterAdvisor: %s fetch failed (non-fatal): %s", label, err)
                 return label, None
+            finally:
+                _LOGGER.debug("MyWaterAdvisor: %s fetch took %.3fs", label, monotonic() - started)
 
-        results = dict(await asyncio.gather(*(_run_one(label, fn()) for label, fn in tasks)))
-        return results
+        tasks = [asyncio.create_task(_run_one(label, fetch)) for label, fetch in requests]
+        try:
+            return dict(await asyncio.gather(*tasks))
+        except (Exception, asyncio.CancelledError):
+            # A fatal error or unload must not leave sibling requests running.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     async def _async_update_data(self) -> dict:
+        await self.async_wait_for_initial_details()
         try:
+            started = monotonic()
             meter_id = await self.client.async_get_meter_id()
+            _LOGGER.debug("MyWaterAdvisor: meter lookup took %.3fs", monotonic() - started)
             # _ensure_meter_info() (called by async_get_meter_id) already caches
             # the meter object — grab it instead of fetching again.
             self.meter_info = self.client._meter_info or {}
@@ -521,7 +556,9 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
                     min(end - LOOKBACK, self._last_processed),
                     end - INITIAL_BACKFILL_LOOKBACK,
                 )
+            started = monotonic()
             rows = await self.client.async_get_hourly_consumption(start, end)
+            _LOGGER.debug("MyWaterAdvisor: hourly readings took %.3fs", monotonic() - started)
         except MyWaterAdvisorAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except MyWaterAdvisorError as err:
@@ -531,7 +568,9 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         clean = _clean_consumption_rows(readings)
         parsed = _parse_and_sort(clean)
 
+        started = monotonic()
         window_total = await self._async_backfill_statistics(parsed)
+        _LOGGER.debug("MyWaterAdvisor: statistics backfill took %.3fs", monotonic() - started)
 
         # Roll the daily counter over at local midnight even when no new
         # reading has arrived yet — otherwise "Today's Water Usage" keeps
@@ -578,12 +617,20 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         if changed:
             await self._async_save()
 
-        # --- Optional features below: each is isolated so a bad guess on one
-        # (mainly avg_households, whose response shape is unconfirmed) can't
-        # take down the core water-total tracking above.
-        # All fired concurrently — a single slow endpoint no longer blocks the
-        # rest from completing. ---
+        data = {
+            "total": round(self._total, 2),
+            "daily_total": round(self._daily_total, 2),
+            "daily_reset_at": self._daily_reset_at,
+            "last_reading_time": self._last_processed,
+            "meter_info": self.meter_info,
+            "raw_rows": clean,
+        }
+        if self.data_or_none is not None:
+            data.update(await self._async_fetch_details(meter_id, end))
+        return data
 
+    async def _async_fetch_details(self, meter_id: str, end: datetime) -> dict:
+        """Fetch alerts, account settings, and billing details."""
         optional = await self._fetch_optional_parallel(
             ("alerts", lambda: self.client.async_get_alerts()),
             ("forecast", lambda: self.client.async_get_forecast()),
@@ -636,6 +683,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
                 billing_cycle_end = current_cycle.get("billingCycleEnd")
 
         if billing_cycle_start:
+            started = monotonic()
             try:
                 cycle_start_dt = datetime.fromisoformat(billing_cycle_start).replace(tzinfo=timezone.utc)
                 daily_rows = await self.client.async_get_daily_consumption(cycle_start_dt, end)
@@ -650,6 +698,11 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
                 raise ConfigEntryAuthFailed(str(err)) from err
             except (MyWaterAdvisorError, ValueError, KeyError) as err:
                 _LOGGER.debug("MyWaterAdvisor: billing cycle usage fetch failed (non-fatal): %s", err)
+            finally:
+                _LOGGER.debug(
+                    "MyWaterAdvisor: billing usage and reconciliation took %.3fs",
+                    monotonic() - started,
+                )
 
         monthly_limit_raw = optional.get("monthly_limit")
         monthly_limit = _parse_monthly_limit(monthly_limit_raw)
@@ -657,12 +710,6 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         avg_households_raw = optional.get("avg_households")
 
         return {
-            "total": round(self._total, 2),
-            "daily_total": round(self._daily_total, 2),
-            "daily_reset_at": self._daily_reset_at,
-            "last_reading_time": self._last_processed,
-            "meter_info": self.meter_info,
-            "raw_rows": clean,
             "alerts": alerts,
             "forecast_gallons": forecast_gallons,
             "vacations": my_vacations,

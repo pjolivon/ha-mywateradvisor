@@ -54,7 +54,7 @@ class MyWaterAdvisorVacationModeSwitch(_MyWaterAdvisorEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        if not self.coordinator.data:
+        if "vacations" not in (self.coordinator.data or {}):
             return None
         return self._current_vacation() is not None
 
@@ -71,6 +71,7 @@ class MyWaterAdvisorVacationModeSwitch(_MyWaterAdvisorEntity, SwitchEntity):
         }
 
     async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_wait_for_initial_details()
         if self._current_vacation() is not None:
             # Already active for today — the portal rejects a second
             # overlapping vacation with a 400 "Vacation already exists".
@@ -84,6 +85,7 @@ class MyWaterAdvisorVacationModeSwitch(_MyWaterAdvisorEntity, SwitchEntity):
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_wait_for_initial_details()
         vacation = self._current_vacation()
         vacation_id = vacation.get("vacationID") if vacation else None
         if vacation_id is None:

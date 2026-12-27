@@ -294,7 +294,7 @@ class MyWaterAdvisorAlertsSensor(_MyWaterAdvisorEntity, SensorEntity):
 
     @property
     def native_value(self) -> int | None:
-        if not self.coordinator.data:
+        if "alerts" not in (self.coordinator.data or {}):
             return None
         return len(self.coordinator.data.get("alerts") or [])
 

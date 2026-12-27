@@ -30,7 +30,7 @@ class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        if not self.coordinator.data:
+        if "alerts" not in (self.coordinator.data or {}):
             return None
         alerts = self.coordinator.data.get("alerts") or []
         return any(
