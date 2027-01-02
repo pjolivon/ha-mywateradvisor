@@ -1,34 +1,32 @@
 schedule_vacation:
-  name: Schedule Vacation
+  name: Schedule vacation
   description: >-
-    Schedule a vacation date range on the MyWaterAdvisor portal — tightens
-    leak/usage alerting while you're away. Applies to all configured
-    MyWaterAdvisor accounts.
+    Schedule a vacation in MyWaterAdvisor to tighten usage alerts while away.
+    If you omit the account, this applies to all configured accounts.
   fields:
     device_id:
-      name: Water Meter Account
+      name: Water meter account
       description: Limit this action to one MyWaterAdvisor account. Omit to apply to all configured accounts.
       required: false
       selector:
         device:
           integration: mywateradvisor
     start_date:
-      name: Start Date
+      name: Start date
       description: First day of the vacation.
       required: true
       selector:
         date:
     end_date:
-      name: End Date
+      name: End date
       description: Last day of the vacation.
       required: true
       selector:
         date:
     daily_limit:
-      name: Daily Consumption Limit
+      name: Daily limit
       description: >-
-        Optional daily gallons threshold that triggers a "Daily Usage During
-        Vacation" alert while away.
+        Trigger a vacation alert when daily usage exceeds this many gallons.
       required: false
       selector:
         number:
@@ -38,13 +36,13 @@ schedule_vacation:
           mode: box
 
 cancel_vacation:
-  name: Cancel Vacation
+  name: Cancel vacation
   description: >-
     Cancel a scheduled vacation. Omit vacation_id to cancel the currently
-    active one (see the Vacation Mode sensor's vacation_id attribute).
+    active one (see the Vacation mode switch's vacation_id attribute).
   fields:
     device_id:
-      name: Water Meter Account
+      name: Water meter account
       description: Limit this action to one MyWaterAdvisor account. Omit to apply to all configured accounts.
       required: false
       selector:
@@ -58,11 +56,11 @@ cancel_vacation:
         text:
 
 clear_billing_cycle_limit:
-  name: Clear Billing Cycle Limit
+  name: Clear billing cycle limit
   description: Remove the configured billing-cycle consumption budget on the portal.
   fields:
     device_id:
-      name: Water Meter Account
+      name: Water meter account
       description: Limit this action to one MyWaterAdvisor account. Omit to apply to all configured accounts.
       required: false
       selector:
@@ -70,21 +68,15 @@ clear_billing_cycle_limit:
           integration: mywateradvisor
 
 resync_statistics:
-  name: Resync Statistics
+  name: Resync statistics
   description: >-
-    One-time recovery for consumption data older than this coordinator's own
-    history predates its LOOKBACK window — for example, days missed before
-    the coordinator existed or before a gap-recovery fix shipped. Forces the
-    next poll to fetch INITIAL_BACKFILL_LOOKBACK days instead of the normal
-    LOOKBACK, re-importing that wider window into Total Usage, Daily Usage,
-    and the Energy dashboard's external statistics. Safe to call any time —
-    it only widens the next fetch, it does not delete or reset existing data.
+    Fetch a longer history on the next poll to recover missing usage and
+    Energy dashboard statistics. Existing data is not reset.
   fields:
     device_id:
-      name: Water Meter Account
+      name: Water meter account
       description: Limit this action to one MyWaterAdvisor account. Omit to apply to all configured accounts.
       required: false
       selector:
         device:
           integration: mywateradvisor
-
