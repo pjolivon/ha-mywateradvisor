@@ -35,3 +35,7 @@ VACATION_DEFAULT_DAILY_LIMIT_GALLONS = 500
 # editing it in the UI is how you keep the rate in sync with your utility.
 DEFAULT_WATER_PRICE_PER_GALLON = 0.00439167
 
+
+MIN_POLL = 30
+DEFAULT_POLL = 60
+MAX_POLL = 360

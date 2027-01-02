@@ -6,6 +6,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -18,7 +19,15 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([MyWaterAdvisorLeakAlertSensor(coordinator, entry)])
+    async_add_entities(
+        [
+            MyWaterAdvisorLeakAlertSensor(coordinator, entry),
+            InsightProblem(coordinator, entry, "potential_leak"),
+            InsightProblem(coordinator, entry, "api_health"),
+            InsightProblem(coordinator, entry, "source_stale"),
+            InsightProblem(coordinator, entry, "abnormal_usage"),
+        ]
+    )
 
 
 class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
@@ -57,3 +66,28 @@ class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
             "alerts_last_success": data.get("alerts_last_success"),
             "leak_alerts": leaks,
         }
+
+
+class InsightProblem(_MyWaterAdvisorEntity, BinarySensorEntity):
+    """Local indication, independent of utility alerts."""
+
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(self, coordinator, entry, key):
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{stable_entry_id(entry)}_{key}"
+        self._attr_translation_key = key
+        if key in ("api_health", "source_stale"):
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        if key == "api_health":
+            self._attr_device_class = BinarySensorDeviceClass.CONNECTIVITY
+
+    @property
+    def available(self):
+        return self.translation_key == "api_health" or super().available
+
+    @property
+    def is_on(self):
+        if self.translation_key == "api_health":
+            return self.coordinator.last_update_success
+        return self.coordinator.data.get(self.translation_key)

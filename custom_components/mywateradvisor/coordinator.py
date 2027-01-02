@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from math import isfinite
 from time import monotonic
 from typing import Any
 
-from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder import get_instance, history
 from homeassistant.components.recorder.models import (
     StatisticData,
     StatisticMeanType,
@@ -23,17 +25,25 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import VOLUME, UnitOfVolume
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from .api import MyWaterAdvisorAuthError, MyWaterAdvisorClient, MyWaterAdvisorError
-from .const import ANOMALY_GALLONS_PER_HOUR, DEFAULT_WATER_PRICE_PER_GALLON, DOMAIN
+from .const import (
+    ANOMALY_GALLONS_PER_HOUR,
+    DEFAULT_POLL,
+    DEFAULT_WATER_PRICE_PER_GALLON,
+    DOMAIN,
+    MAX_POLL,
+    MIN_POLL,
+)
+from .insights import HOUR, insights
 
 _LOGGER = logging.getLogger(__name__)
 
-UPDATE_INTERVAL = timedelta(hours=1)
 LOOKBACK = timedelta(days=3)
 # How far back a single poll is allowed to reach to recover a gap (fresh
 # install, or the coordinator/HA having been down or unavailable for a
@@ -72,31 +82,48 @@ def _coerce_limit(value) -> float | None:
     return None
 
 
-def _clean_consumption_rows(readings: list) -> list[dict]:
-    clean = []
+def _consumption(row: dict, *, hourly: bool) -> float | None:
+    value = row.get("cons")
+    if isinstance(value, bool) or row.get("estimationType") not in (0, None):
+        return None
+    try:
+        gallons = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not isfinite(gallons) or gallons < 0 or (hourly and gallons > ANOMALY_GALLONS_PER_HOUR):
+        return None
+    return gallons
+
+
+def _billing_total(readings: list, start: datetime, end: datetime) -> float:
+    """Require exactly one valid reading per local calendar date, inclusive."""
+    expected = (end.date() - start.date()).days + 1
+    if not isinstance(readings, list) or not readings or len(readings) != expected:
+        raise ValueError("Incomplete daily readings")
+    seen = set()
+    total = 0.0
+    for row in readings:
+        if not isinstance(row, dict):
+            raise TypeError("Invalid daily reading")
+        day = dt_util.as_local(datetime.fromisoformat(row["dateTime"])).date()
+        gallons = _consumption(row, hourly=False)
+        if gallons is None or day in seen or not start.date() <= day <= end.date():
+            raise ValueError("Invalid daily coverage")
+        seen.add(day)
+        total += gallons
+    if not isfinite(total):
+        raise ValueError("Invalid daily total")
+    return round(total, 2)
+
+
+def _completed_hours(readings: list, end: datetime) -> dict[datetime, float]:
+    """Count timestamp collisions before dropping invalid consumption values."""
+    aligned = []
     for row in readings:
         if not isinstance(row, dict):
             continue
-        cons = row.get("cons")
-        estimation_type = row.get("estimationType", 0)
-        if cons is None or estimation_type not in (0, None):
-            continue
-        if not isinstance(cons, (int, float)):
-            try:
-                cons = float(cons)
-            except (TypeError, ValueError):
-                continue
-        if cons < 0 or cons > ANOMALY_GALLONS_PER_HOUR:
-            continue
-        clean.append({**row, "cons": cons})
-    return clean
-
-
-def _parse_and_sort(clean: list[dict]) -> list[tuple[datetime, float]]:
-    parsed = []
-    for row in clean:
         raw_dt = row.get("dateTime")
-        if not raw_dt:
+        if not isinstance(raw_dt, str) or raw_dt[10:11] not in ("T", " "):
             continue
         try:
             # The portal returns naive "YYYY-MM-DDTHH:MM:SS" strings. The
@@ -110,11 +137,26 @@ def _parse_and_sort(clean: list[dict]) -> list[tuple[datetime, float]]:
             # stamps it with the local zone rather than converting, which is
             # what we want here; as_utc() then gives a proper tz-aware
             # instant (DST-safe) for the rest of the pipeline.
-            ts = dt_util.as_utc(dt_util.as_local(datetime.fromisoformat(raw_dt)))
-        except (ValueError, TypeError):
+            stamp = datetime.fromisoformat(raw_dt)
+            local = dt_util.as_local(stamp)
+            if local.minute or local.second or local.microsecond:
+                continue
+            if (
+                stamp.tzinfo is None
+                and local.utcoffset() != local.replace(fold=1).utcoffset()
+            ):
+                continue  # Cannot align ambiguous or nonexistent local times to history.
+            ts = dt_util.as_utc(local)
+        except (ValueError, TypeError, OverflowError):
             continue
-        parsed.append((ts, row["cons"]))
-    return sorted(parsed, key=lambda item: item[0])
+        if end - INITIAL_BACKFILL_LOOKBACK <= ts <= end - HOUR:
+            aligned.append((ts, row))
+    counts = Counter(ts for ts, _ in aligned)
+    return {
+        ts: gallons
+        for ts, row in aligned
+        if counts[ts] == 1 and (gallons := _consumption(row, hourly=True)) is not None
+    }
 
 
 def _parse_monthly_limit(raw) -> float | None:
@@ -136,15 +178,24 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, entry_id: str, email: str, password: str
     ) -> None:
-        super().__init__(hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=UPDATE_INTERVAL)
-        self.client = MyWaterAdvisorClient(async_get_clientsession(hass), email, password)
+        minutes = entry.options.get("poll_minutes", DEFAULT_POLL)
+        if type(minutes) is not int:
+            minutes = DEFAULT_POLL
+        interval = timedelta(minutes=max(MIN_POLL, min(minutes, MAX_POLL)))
+        super().__init__(
+            hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=interval
+        )
+        self.client = MyWaterAdvisorClient(
+            async_get_clientsession(hass), email, password
+        )
         self._store = Store(hass, STORAGE_VERSION, f"{DOMAIN}_{entry_id}")
         self._initial_details_task: asyncio.Task[None] | None = None
-        self._total = 0.0
+        self._total: float | None = None
         self._daily_total = 0.0
         self._daily_date: str | None = None
         self._daily_reset_at: datetime | None = None
         self._last_processed: datetime | None = None
+        self._hours: dict[datetime, float] = {}
         self.meter_info: dict = {}
         # Dedicated external statistics — deliberately NOT the live sensor's
         # own statistic_id (see MyWaterAdvisorTotalSensor's docstring for why
@@ -188,7 +239,10 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         stored = await self._store.async_load()
         if not stored:
             return
-        self._total = stored.get("total", 0.0)
+        self._hours = {
+            datetime.fromisoformat(k): v for k, v in stored.get("hours", {}).items()
+        }
+        self._total = stored.get("total")
         self._daily_total = stored.get("daily_total", 0.0)
         self._daily_date = stored.get("daily_date")
         daily_reset_at = stored.get("daily_reset_at")
@@ -202,16 +256,23 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
                 # normalized to UTC.
                 parsed_ts = parsed_ts.replace(tzinfo=UTC)
             self._last_processed = parsed_ts
-        self._water_price_per_gallon = stored.get("water_price_per_gallon", DEFAULT_WATER_PRICE_PER_GALLON)
+        self._water_price_per_gallon = stored.get(
+            "water_price_per_gallon", DEFAULT_WATER_PRICE_PER_GALLON
+        )
 
     async def _async_save(self) -> None:
         await self._store.async_save(
             {
+                "hours": {k.isoformat(): v for k, v in self._hours.items()},
                 "total": self._total,
                 "daily_total": self._daily_total,
                 "daily_date": self._daily_date,
-                "daily_reset_at": self._daily_reset_at.isoformat() if self._daily_reset_at else None,
-                "last_processed": self._last_processed.isoformat() if self._last_processed else None,
+                "daily_reset_at": self._daily_reset_at.isoformat()
+                if self._daily_reset_at
+                else None,
+                "last_processed": self._last_processed.isoformat()
+                if self._last_processed
+                else None,
                 "water_price_per_gallon": self._water_price_per_gallon,
             }
         )
@@ -236,7 +297,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
 
         Uses async_add_external_statistics under our own "mywateradvisor:..."
         statistic_id rather than the live sensor's entity-based one, so this
-        can never collide with HA's native total_increasing compiler (that
+        can never collide with HA's native statistics compiler (that
         collision is what corrupted the Energy dashboard previously — see
         MyWaterAdvisorTotalSensor's docstring).
 
@@ -249,12 +310,8 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         ``ts > last_start`` filter silently discarded those revisions and left
         the Energy dashboard with wrong/stale totals.
 
-        To keep this idempotent (re-importing overlapping rows must not
-        double-count), the running sum is re-seeded each poll to the stored
-        sum at the earliest bucket we're re-importing, minus that bucket's
-        own old contribution — i.e. the cumulative sum just BEFORE the first
-        bucket. Existing rows are read via statistics_during_period. This
-        mirrors the reference implementation's baseline-subtraction approach.
+        Seed from the last stored sum strictly before the first bucket.
+        Defer partial rewrites that would strand a stored downstream sum.
 
         Wrapped in one broad try/except, like the optional-feature fetches
         below: this is a nice-to-have for the Energy dashboard, and a
@@ -269,36 +326,14 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             return
 
         try:
-            # Hour-aligned starts, as required by the recorder (minutes/seconds
-            # must be zero) and as returned by statistics_during_period.
-            buckets = [
-                (ts.replace(minute=0, second=0, microsecond=0), cons) for ts, cons in parsed
-            ]
-            first_start = buckets[0][0]
-
-            # Cumulative sum of the NEW bucket values up to and including each
-            # start. Used to recover the pre-window baseline: for any existing
-            # stored row whose start matches one of our buckets, the stored sum
-            # already includes that bucket's (old) value, so
-            #   baseline = stored_sum - bucket_total_at_that_start
-            # is the cumulative sum just before that bucket. Re-adding every
-            # bucket from there on then reproduces the correct running totals
-            # without double-counting the re-imported window.
-            bucket_totals: dict[datetime, float] = {}
-            running_bucket_total = 0.0
-            for start, cons in buckets:
-                running_bucket_total = round(running_bucket_total + per_reading_value(cons), round_digits)
-                bucket_totals[start] = running_bucket_total
-
-            running_sum = await self._async_baseline_sum(statistic_id, first_start, bucket_totals)
+            running_sum = await self._async_baseline_sum(statistic_id, {ts for ts, _ in parsed})
+            if running_sum is None:
+                return None
 
             statistics: list[StatisticData] = []
-            for ts, cons in buckets:
+            for ts, cons in parsed:
                 running_sum = round(running_sum + per_reading_value(cons), round_digits)
                 statistics.append(StatisticData(start=ts, sum=running_sum))
-
-            if not statistics:
-                return
 
             metadata = StatisticMetaData(
                 has_mean=False,
@@ -325,64 +360,31 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             )
 
     async def _async_baseline_sum(
-        self, statistic_id: str, first_start: datetime, bucket_totals: dict[datetime, float]
-    ) -> float:
-        """Recover the cumulative sum stored just before the import window.
+        self, statistic_id: str, starts: set[datetime]
+    ) -> float | None:
+        """Return the predecessor sum, or defer if any later point is missing.
 
-        See _async_import_external_statistic for the double-counting rationale.
-        ``bucket_totals`` maps each bucket start to the cumulative sum of NEW
-        bucket values up to and including that start.
-
-        1. Read the existing statistic rows from ``first_start`` onward.
-        2. For the first stored row whose start matches a bucket we're
-           re-importing, the stored sum includes that bucket's old value, so
-           ``stored_sum - bucket_total[start]`` is the baseline before the
-           window — re-adding the buckets reproduces correct running totals.
-        3. If no stored row falls inside the window (first import, or the
-           window slid past all stored rows), fall back to the statistic's
-           last stored sum — but only if it predates ``first_start`` (else
-           re-adding the window would double-count it). Brand-new statistics
-           start at 0.0.
+        With N unique starts, the latest N+1 rows must include a predecessor,
+        exhaust this integration's zero-based series, or reveal an omitted row.
+        Never subtract a revised amount from the old cumulative sum.
         """
-        period_stats = await get_instance(self.hass).async_add_executor_job(
-            statistics_during_period,
-            self.hass,
-            first_start,
-            None,
-            {statistic_id},
-            "hour",
-            None,
-            {"sum"},
+        first_start = min(starts)
+        stats = await get_instance(self.hass).async_add_executor_job(
+            get_last_statistics, self.hass, len(starts) + 1, statistic_id, False, {"sum"}
         )
-        existing = period_stats.get(statistic_id, []) if period_stats else []
-        for record in existing:
+        previous = {}
+        for record in stats.get(statistic_id, []):
             raw_start = record.get("start")
             record_start = (
                 dt_util.utc_from_timestamp(raw_start)
                 if isinstance(raw_start, (int, float))
                 else dt_util.as_utc(raw_start)
             )
-            if record_start in bucket_totals and record.get("sum") is not None:
-                return float(record["sum"]) - bucket_totals[record_start]
-
-        # No stored row inside the window: carry the last stored sum forward
-        # only if it predates first_start (its contribution is entirely below
-        # the window, so re-adding the window doesn't re-count it).
-        last_stats = await get_instance(self.hass).async_add_executor_job(
-            get_last_statistics, self.hass, 1, statistic_id, True, {"sum"}
-        )
-        if last_stats.get(statistic_id):
-            last_row = last_stats[statistic_id][0]
-            last_sum = last_row.get("sum")
-            raw_start = last_row.get("start")
-            last_start = (
-                dt_util.utc_from_timestamp(raw_start)
-                if isinstance(raw_start, (int, float))
-                else dt_util.as_utc(raw_start)
-            )
-            if last_sum is not None and last_start is not None and last_start < first_start:
-                return float(last_sum)
-        return 0.0
+            if record_start < first_start:
+                previous[record_start] = record["sum"]
+            elif record_start not in starts:
+                return None
+        return float(previous[max(previous)]) if previous else 0.0
 
     async def _async_stat_sum_before(self, statistic_id: str, at: datetime) -> float:
         """Return the external statistic's cumulative sum as of just before
@@ -394,7 +396,8 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         Used by the billing-cycle reconciliation check below.
         """
         period_stats = await get_instance(self.hass).async_add_executor_job(
-            statistics_during_period, self.hass, None, at, {statistic_id}, "hour", None, {"sum"},
+            statistics_during_period, self.hass, datetime(1970, 1, 1, tzinfo=UTC),
+            at, {statistic_id}, "hour", None, {"sum"},
         )
         rows = period_stats.get(statistic_id, []) if period_stats else []
         if not rows:
@@ -449,12 +452,12 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             "delta": delta,
         }
 
-    async def _async_backfill_statistics(self, parsed: list[tuple[datetime, float]]) -> float | None:
-        """Import both external statistics; returns the volume statistic's
-        final running sum (see _async_import_external_statistic) for the
-        caller to reuse as the live Total sensor's value."""
+    async def _async_backfill_statistics(
+        self, parsed: list[tuple[datetime, float]]
+    ) -> tuple[float | None, float | None]:
+        """Return submitted volume and cost sums independently; None means deferred."""
         if not parsed:
-            return None
+            return None, None
         volume_total = await self._async_import_external_statistic(
             parsed,
             statistic_id=self._external_statistic_id,
@@ -464,7 +467,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             per_reading_value=lambda cons: cons,
             round_digits=2,
         )
-        await self._async_import_external_statistic(
+        cost_total = await self._async_import_external_statistic(
             parsed,
             statistic_id=self._external_cost_statistic_id,
             name=EXTERNAL_COST_STATISTIC_NAME,
@@ -473,7 +476,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             per_reading_value=lambda cons: cons * self._water_price_per_gallon,
             round_digits=4,
         )
-        return volume_total
+        return volume_total, cost_total
 
     @callback
     def async_start_initial_details(self, entry: ConfigEntry) -> None:
@@ -536,20 +539,92 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
+    def _repair(self, key: str, active: bool) -> None:
+        entry_id = self.config_entry.entry_id
+        issue_id = f"{entry_id}_{key}"
+        if active:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                config_entry_id=entry_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=key,
+            )
+        else:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
     async def _async_update_data(self) -> dict:
+        try:
+            data = await self._async_poll()
+        except UpdateFailed:
+            self._repair("api_failure", True)
+            raise
+        self._repair("api_failure", False)
+        self._repair("source_stale", data["source_stale"])
+        try:
+            data["context"] = await self._async_context(data["last_reading_time"])
+        except Exception as err:  # noqa: BLE001 - Optional local history must never block alert updates.
+            _LOGGER.debug("Recorder context unavailable: %s", type(err).__name__)
+            data["context"] = {}
+        return data
+
+    async def _async_context(self, start):
+        zones = self.config_entry.options.get("irrigation", [])
+        soil = self.config_entry.options.get("soil_moisture")
+        sources = [*zones, soil] if soil else zones
+        if not start or not sources:
+            return {}
+        end = start + HOUR
+        records = await get_instance(self.hass).async_add_executor_job(
+            history.get_significant_states, self.hass, start, end, sources
+        )
+
+        def samples(entity_id):
+            return [
+                s for s in records.get(entity_id, []) if start <= s.last_updated < end
+            ]
+
+        observed = False
+        for zone in zones:
+            states = samples(zone)
+            if any(s.state in ("on", "open") for s in states):
+                observed = True
+                break
+            if (
+                not states
+                or states[0].last_updated != start
+                or any(s.state not in ("off", "closed") for s in states)
+            ):
+                observed = None
+        result = {"irrigation_observed": observed} if zones else {}
+        if soil:
+            states = samples(soil)
+            percent = None
+            if states and states[-1].attributes.get("unit_of_measurement") == "%":
+                value = _coerce_limit(states[-1].state)
+                if value is not None and 0 <= value <= 100:
+                    percent = value
+            result["soil_moisture_percent"] = percent
+        return result
+
+    async def _async_poll(self) -> dict:
         await self.async_wait_for_initial_details()
         try:
             started = monotonic()
             meter_id = await self.client.async_get_meter_id()
-            _LOGGER.debug("MyWaterAdvisor: meter lookup took %.3fs", monotonic() - started)
+            _LOGGER.debug(
+                "MyWaterAdvisor: meter lookup took %.3fs", monotonic() - started
+            )
             # _ensure_meter_info() (called by async_get_meter_id) already caches
             # the meter object — grab it instead of fetching again.
             self.meter_info = self.client._meter_info or {}
-            end = datetime.now(UTC)
+            end = dt_util.utcnow()
             # Normally just LOOKBACK days back. But widen back to
             # `_last_processed` (capped at INITIAL_BACKFILL_LOOKBACK so a very
             # long outage doesn't balloon the request) whenever the gap since
-            # the last successful poll is bigger than LOOKBACK — see
+            # the last joint statistics submission is bigger than LOOKBACK — see
             # INITIAL_BACKFILL_LOOKBACK's docstring for why.
             if self._last_processed is None:
                 start = end - INITIAL_BACKFILL_LOOKBACK
@@ -559,26 +634,38 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
                     end - INITIAL_BACKFILL_LOOKBACK,
                 )
             started = monotonic()
-            rows = await self.client.async_get_hourly_consumption(start, end)
-            _LOGGER.debug("MyWaterAdvisor: hourly readings took %.3fs", monotonic() - started)
+            rows = await self.client.async_get_hourly_consumption(
+                dt_util.as_local(start), dt_util.as_local(end)
+            )
+            _LOGGER.debug(
+                "MyWaterAdvisor: hourly readings took %.3fs", monotonic() - started
+            )
         except MyWaterAdvisorAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except MyWaterAdvisorError as err:
-            raise UpdateFailed(str(err)) from err
+            raise UpdateFailed("Hourly request failed") from err
 
-        readings = rows if isinstance(rows, list) else rows.get("data", [])
-        clean = _clean_consumption_rows(readings)
-        parsed = _parse_and_sort(clean)
+        readings = rows.get("data") if isinstance(rows, dict) else rows
+        if not isinstance(readings, list):
+            raise UpdateFailed("Invalid hourly response")
+        clean = [
+            {**row, "cons": gallons}
+            for row in readings
+            if isinstance(row, dict) and (gallons := _consumption(row, hourly=True)) is not None
+        ]
+        completed = _completed_hours(readings, end)
 
         started = monotonic()
-        window_total = await self._async_backfill_statistics(parsed)
-        _LOGGER.debug("MyWaterAdvisor: statistics backfill took %.3fs", monotonic() - started)
+        volume_total, cost_total = await self._async_backfill_statistics(sorted(completed.items()))
+        _LOGGER.debug(
+            "MyWaterAdvisor: statistics backfill took %.3fs", monotonic() - started
+        )
 
         # Roll the daily counter over at local midnight even when no new
         # reading has arrived yet — otherwise "Today's Water Usage" keeps
         # showing yesterday's total until a reading dated in the new day
         # finally comes in.
-        current_local_day = dt_util.now().strftime("%Y-%m-%d")
+        current_local_day = dt_util.as_local(end).strftime("%Y-%m-%d")
         day_rolled_over = current_local_day != self._daily_date
         if day_rolled_over:
             self._daily_date = current_local_day
@@ -586,46 +673,45 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             # Mark the rollover with the exact reset instant (local midnight)
             # so the daily sensor's TOTAL statistics treat it as a deliberate
             # reset rather than an anomalous drop.
-            self._daily_reset_at = dt_util.start_of_local_day()
-
-        changed = day_rolled_over
-
-        if parsed:
-            # Recomputed fresh from the whole lookback window every poll,
-            # rather than incrementally accumulated past a "last processed"
-            # watermark: the portal publishes hourly buckets late or revises
-            # them after the fact (see _async_import_external_statistic), and
-            # a watermark silently drops any such bucket whose timestamp
-            # falls at or before one that already advanced it — this was
-            # under-reporting real days by 30-90% versus the provider's own
-            # portal totals.
-            self._daily_total = round(
-                sum(
-                    cons
-                    for ts, cons in parsed
-                    if dt_util.as_local(ts).strftime("%Y-%m-%d") == self._daily_date
-                ),
-                2,
+            self._daily_reset_at = dt_util.start_of_local_day(
+                dt_util.as_local(end).date()
             )
-            newest = parsed[-1][0]
-            if self._last_processed is None or newest > self._last_processed:
-                self._last_processed = newest
-            changed = True
 
-        if window_total is not None:
-            self._total = round(window_total, 2)
-            changed = True
+        # Replace the requested window wholesale: missing rows invalidate prior values.
+        requested_day = dt_util.as_local(start).date()
+        self._hours = {
+            ts: v
+            for ts, v in self._hours.items()
+            if end - INITIAL_BACKFILL_LOOKBACK <= ts
+            and dt_util.as_local(ts).date() < requested_day
+        }
+        latest = max(completed, default=None)
+        self._hours.update(completed)
+        metrics = insights(self._hours, end, latest)
+        self._daily_total = metrics["daily_total"]
+        if volume_total is not None:
+            self._total = round(volume_total, 2)
 
-        if changed:
-            await self._async_save()
+        # Source freshness is independent of Recorder. Keep the recovery window
+        # (including a manual resync's None) until both submissions succeed.
+        if (
+            volume_total is not None
+            and cost_total is not None
+            and latest is not None
+            and (self._last_processed is None or latest > self._last_processed)
+        ):
+            self._last_processed = latest
+
+        await self._async_save()
 
         data = {
-            "total": round(self._total, 2),
-            "daily_total": round(self._daily_total, 2),
+            "total": self._total,
             "daily_reset_at": self._daily_reset_at,
-            "last_reading_time": self._last_processed,
+            "last_reading_time": latest,
             "meter_info": self.meter_info,
             "raw_rows": clean,
+            **metrics,
+            "last_successful_sync": dt_util.utcnow(),
         }
         if self.data_or_none is not None:
             data.update(await self._async_fetch_details(meter_id, end))
@@ -700,18 +786,18 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         if billing_cycle_start:
             started = monotonic()
             try:
-                cycle_start_dt = datetime.fromisoformat(billing_cycle_start).replace(tzinfo=UTC)
-                daily_rows = await self.client.async_get_daily_consumption(cycle_start_dt, end)
-                daily_readings = daily_rows if isinstance(daily_rows, list) else daily_rows.get("data", [])
-                billing_cycle_usage = round(
-                    sum(row["cons"] for row in _clean_consumption_rows(daily_readings)), 2
-                )
+                first_day = dt_util.as_local(datetime.fromisoformat(billing_cycle_start)).date()
+                cycle_start_dt = dt_util.start_of_local_day(first_day)
+                local_end = dt_util.as_local(end)
+                daily_rows = await self.client.async_get_daily_consumption(cycle_start_dt, local_end)
+                daily_readings = daily_rows.get("data") if isinstance(daily_rows, dict) else daily_rows
+                billing_cycle_usage = _billing_total(daily_readings, cycle_start_dt, local_end)
                 cycle_reconciliation = await self._async_reconcile_billing_cycle(
                     cycle_start_dt, end, billing_cycle_usage
                 )
             except MyWaterAdvisorAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
-            except (MyWaterAdvisorError, ValueError, KeyError) as err:
+            except (MyWaterAdvisorError, ValueError, KeyError, TypeError, OverflowError) as err:
                 _LOGGER.debug("MyWaterAdvisor: billing cycle usage fetch failed (non-fatal): %s", type(err).__name__)
             finally:
                 _LOGGER.debug(
