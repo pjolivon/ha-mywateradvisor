@@ -30,10 +30,10 @@
     "step": {
       "init": {
         "title": "Polling and historical context",
-        "description": "Optional sources use local Recorder history for the last completed portal hour. They never change leak indications.",
+        "description": "Poll every 30–360 minutes. Optional sources such as Rain Bird use local Recorder history for the last completed portal hour. They never change leak indications.",
         "data": {
-          "poll_minutes": "Poll interval in minutes (30–360)",
-          "irrigation": "Rain Bird or other irrigation zones",
+          "poll_minutes": "Poll interval (minutes)",
+          "irrigation": "Irrigation zones",
           "soil_moisture": "Soil moisture sensor (%)"
         }
       }
@@ -42,19 +42,19 @@
   "entity": {
     "sensor": {
       "consecutive_hours": {
-        "name": "Consecutive hours of reported use"
+        "name": "Consecutive usage hours"
       },
       "overnight": {
         "name": "Overnight usage"
       },
       "average_7d": {
-        "name": "7-day average daily usage"
+        "name": "7-day daily average"
       },
       "average_30d": {
-        "name": "30-day average daily usage"
+        "name": "30-day daily average"
       },
       "projected_monthly_cost": {
-        "name": "Projected monthly cost"
+        "name": "Monthly cost estimate"
       },
       "last_successful_sync": {
         "name": "Last successful sync"
@@ -65,10 +65,10 @@
         "name": "API health"
       },
       "source_stale": {
-        "name": "Source stale"
+        "name": "Stale data"
       },
       "potential_leak": {
-        "name": "Potential leak (hourly pattern)"
+        "name": "Potential leak (hourly)"
       },
       "abnormal_usage": {
         "name": "Abnormal usage yesterday"

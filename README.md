@@ -24,8 +24,8 @@ dashboard.
   cost backfilled as external statistics (`Water Meter Consumption` /
   `Water Meter Cost`), independent of the live entities so dashboard history
   survives reloads and account re-adds.
-- **Leak and alert monitoring** — a `Leak Alert` binary sensor plus an
-  `Active Alerts` count sourced from the portal's own alerting.
+- **Leak and alert monitoring** — a `Leak alert` binary sensor plus an
+  `Active alerts` count sourced from the portal's own alerting.
 - **Vacation mode** — toggle a switch to schedule/cancel a vacation, or call
   a service for a specific date range and daily limit.
 - **Billing-cycle tracking** — usage so far, an end-of-cycle forecast, and an
@@ -51,9 +51,13 @@ dashboard.
 
 Configuration is done entirely through the UI:
 
-**Settings → Devices & Services → Add Integration → MyWaterAdvisor**
+**Settings → Devices & services → Add integration → MyWaterAdvisor**
 
 Enter the email and password you use to log into the MyWaterAdvisor portal.
+
+## Display changes (1.8.1)
+
+Shorter labels and suggested display precision leave stored readings and existing entity IDs unchanged. If a template compares `friendly_name` text, check the [name changes](CHANGELOG.md) or use entity IDs instead.
 
 ## Historical water insights (1.8.0)
 
@@ -66,7 +70,7 @@ leak. Do not use these signals alone to operate a shutoff valve.
 2. Under **Settings → Devices & services → MyWaterAdvisor → Configure**, set
    the poll interval (30–360 minutes, default 60). Saving reloads the entry.
    Polling faster does not make the utility publish faster.
-3. Set **Price Per Gallon** on the Water Meter device to your variable USD rate.
+3. Set **Price per gallon** on the Water Meter device to your variable USD rate.
    Divide a rate quoted per thousand gallons by 1,000. The initial rate is
    $0.00439167 per gallon; it is not obtained from your bill.
 4. Optionally select Rain Bird or other irrigation zone switches, binary sensors
@@ -75,13 +79,13 @@ leak. Do not use these signals alone to operate a shutoff valve.
 
 | Entity | Meaning |
 |---|---|
-| Consecutive hours of reported use | Number of adjacent positive hours ending at Last Reading Time. A zero or gap stops the run. It is a lower bound if earlier history is missing; unknown on stale data. |
-| Potential leak (hourly pattern) | On for at least six such hours. Off if an explicit zero breaks the run before six. Otherwise unknown, including stale coverage. Separate from the utility's **Leak Alert**. Normal use can trigger it. |
+| Consecutive usage hours | Number of adjacent positive hours ending at Last reading. A zero or gap stops the run. It is a lower bound if earlier history is missing; unknown on stale data. |
+| Potential leak (hourly) | On for at least six such hours. Off if an explicit zero breaks the run before six. Otherwise unknown, including stale coverage. Separate from the utility's **Leak alert**. Normal use can trigger it. |
 | Overnight usage | Gallons from local midnight up to 06:00 for the most recently ended night. Before 06:00 this is yesterday's window. |
-| 7-day / 30-day average daily usage | Gallons per day over exactly the preceding 7 or 30 local calendar days, excluding today. |
+| 7-day / 30-day daily average | Gallons per day over exactly the preceding 7 or 30 local calendar days, excluding today. |
 | Abnormal usage yesterday | Yesterday used at least twice the daily average of the seven days immediately before it. Unknown for a zero baseline or incomplete days. |
-| Projected monthly cost | 7-day daily average × days in this calendar month × Price Per Gallon. Not the portal billing-cycle forecast. Excludes fixed charges, taxes, tiers and seasonal changes. |
-| Source stale | At the last successful poll, no usable completed hour was returned or its end was at least 24 hours old. This checks coverage, not meter health. |
+| Monthly cost estimate | 7-day daily average × days in this calendar month × Price per gallon. Not the portal billing-cycle forecast. Excludes fixed charges, taxes, tiers and seasonal changes. |
+| Stale data | At the last successful poll, no usable completed hour was returned or its end was at least 24 hours old. This checks coverage, not meter health. |
 | API health | Connectivity for the coordinator refresh. A valid empty hourly list can mean connected **and** stale. Optional portal alerts have their own `alerts_stale` indicator. |
 | Last successful sync | Time of the last successful core poll, not a reading time. Remains visible with API health after a failed refresh while the entry is loaded. |
 
@@ -92,24 +96,23 @@ duplicate and ambiguous hours. If a response omits a stored hour at or after
 the first hour being rewritten, the integration defers that statistics update
 rather than changing cumulative sums across the gap. Local days can have
 23 or 25 hours. Totals and averages need every hour in their window; a gap is
-not zero. Daily Usage covers midnight through the last completed hour returned
+not zero. Daily usage covers midnight through the last completed hour returned
 for today, or is unknown if missing or interrupted. A new installation without
 a successful statistics import does not report an initial zero total.
 
 The integration stores up to 35 days of normalized hourly usage locally. Each
 poll replaces the requested dates, normally the past three days through today.
-On upgrade, allow time to accumulate history or enable the **Resync
-Statistics** button (disabled by default) and press it once to request a wider backfill. This also reimports Energy
+On upgrade, allow time to accumulate history or enable the **Resync statistics** button (disabled by default) and press it once to request a wider backfill. This also reimports Energy
 statistics; it cannot recover data the provider does not supply. No additional
 portal calls are made for these insights.
 
-Last successful sync and Last Reading Time describe the portal response, not
+Last successful sync and Last reading describe the portal response, not
 Recorder writes. If either usage or cost is deferred, the next poll retries
 from the previous import boundary, even after restart. Manual resync keeps
 the full rolling 35-day window until both submissions succeed. Older data can
 age out, and Recorder accepting a submission does not confirm a database write.
 
-**Total Usage** now uses `total` without a reset instead of `total_increasing`.
+**Total usage** now uses `total` without a reset instead of `total_increasing`.
 A downward revision counts as a negative change when received, not a new meter
 cycle. This does not repair earlier live sensor statistics. Use the separate
 **Water Meter Consumption** statistic for usage by the original hour.
@@ -134,23 +137,31 @@ sensor exposes raw rows locally; do not share its attributes publicly.
 
 ## Entities
 
+Home Assistant suggests two decimals for USD estimates, one for gallons
+(including daily averages) and none for alert counts or consecutive hours.
+These are display defaults only. The price per gallon still accepts eight
+decimal places. Existing entity IDs, statistics and custom display settings
+stay in place. To see a new default label, clear only the custom name on that
+entity, not its entity ID. See the [changelog](CHANGELOG.md) for renamed labels.
+
 | Entity | Type | Notes |
 |---|---|---|
-| Total Usage | Sensor | Correctable running total, gallons (`total`, no reset) |
-| Daily Usage | Sensor | Resets at local midnight |
-| Billing Cycle Usage | Sensor | Requires one valid portal daily total for each local date from cycle start through today, inclusive. Unknown if coverage is incomplete. The hourly spike limit does not apply to whole days. |
-| Billing Cycle Forecast | Sensor | Portal's own end-of-cycle projection |
-| Forecasted Cost | Sensor | Billing Cycle Forecast × Price Per Gallon |
-| Neighborhood Average Usage | Sensor | Diagnostic — most recent completed month |
-| Active Alerts | Sensor | Diagnostic — count of active portal alerts |
-| Last Reading Time | Sensor | Diagnostic — start of the latest usable completed portal hour, not a physical read |
-| Serial Number | Sensor | Diagnostic |
-| Service Address | Sensor | Diagnostic |
+| Total usage | Sensor | Correctable running total, gallons (`total`, no reset) |
+| Daily usage | Sensor | Resets at local midnight |
+| Billing cycle usage | Sensor | Requires one valid portal daily total for each local date from cycle start through today, inclusive. Unknown if coverage is incomplete. The hourly spike limit does not apply to whole days. |
+| Cycle usage forecast | Sensor | Portal's own end-of-cycle projection |
+| Cycle cost estimate | Sensor | Cycle usage forecast × Price per gallon |
+| Neighborhood average | Sensor | Diagnostic — most recent completed month |
+| Active alerts | Sensor | Diagnostic — count of active portal alerts |
+| Last reading | Sensor | Diagnostic — start of the latest usable completed portal hour, not a physical read |
+| Serial number | Sensor | Diagnostic |
+| Service address | Sensor | Diagnostic |
 | Debug | Sensor | Diagnostic, **disabled by default** — raw last-poll payload |
-| Leak Alert | Binary sensor | On when the portal reports a suspected leak |
-| Billing Cycle Limit | Number | Editable consumption budget sent to the portal |
-| Price Per Gallon | Number | Local USD/gallon rate for statistics and both cost estimates |
-| Vacation Mode | Switch | On schedules a 30-day vacation from today; off cancels it |
+| Leak alert | Binary sensor | On when the portal reports a suspected leak |
+| Billing cycle limit | Number | Editable consumption budget sent to the portal |
+| Price per gallon | Number | Local USD/gallon rate for statistics and both cost estimates |
+| Vacation mode | Switch | On schedules a 30-day vacation from today; off cancels it |
+| Resync statistics | Button | Diagnostic, disabled by default — request a wider backfill |
 
 ## Services
 

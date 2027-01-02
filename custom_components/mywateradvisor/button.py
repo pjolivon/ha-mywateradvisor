@@ -34,7 +34,7 @@ class MyWaterAdvisorResyncButton(_MyWaterAdvisorEntity, ButtonEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:database-sync-outline"
-    _attr_name = "Resync Statistics"
+    _attr_name = "Resync statistics"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)

@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.8.1 — Display updates
+
+- Shorter sentence-case labels for entities, settings and actions. Cycle and calendar-month estimates remain distinct.
+- Added icons for consecutive hours, overnight usage and daily averages.
+- Suggested display precision: two decimals for USD estimates, one for gallon readings and daily averages, none for counts and hours. No changes to native values, units, price precision, IDs, statistics or automation targets.
+
+<details>
+<summary>Changed default entity names (without the device prefix)</summary>
+
+| Previous | New |
+|---|---|
+| Total Usage | Total usage |
+| Daily Usage | Daily usage |
+| Last Reading Time | Last reading |
+| Serial Number | Serial number |
+| Service Address | Service address |
+| Billing Cycle Forecast | Cycle usage forecast |
+| Forecasted Cost | Cycle cost estimate |
+| Active Alerts | Active alerts |
+| Billing Cycle Usage | Billing cycle usage |
+| Neighborhood Average Usage | Neighborhood average |
+| Leak Alert | Leak alert |
+| Resync Statistics | Resync statistics |
+| Billing Cycle Limit | Billing cycle limit |
+| Price Per Gallon | Price per gallon |
+| Vacation Mode | Vacation mode |
+| Consecutive hours of reported use | Consecutive usage hours |
+| 7-day average daily usage | 7-day daily average |
+| 30-day average daily usage | 30-day daily average |
+| Projected monthly cost | Monthly cost estimate |
+| Potential leak (hourly pattern) | Potential leak (hourly) |
+| Source stale | Stale data |
+
+</details>
+
 ## 1.8.0 — Historical water insights
 
 - Retry deferred usage or cost imports across restarts, including manual resyncs, within the rolling 35-day limit.

@@ -103,8 +103,9 @@ class MyWaterAdvisorTotalSensor(_MyWaterAdvisorEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.WATER
     _attr_state_class = SensorStateClass.TOTAL
     _attr_native_unit_of_measurement = UnitOfVolume.GALLONS
+    _attr_suggested_display_precision = 1
     _attr_icon = "mdi:water"
-    _attr_name = "Total Usage"
+    _attr_name = "Total usage"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -131,8 +132,9 @@ class MyWaterAdvisorDailySensor(_MyWaterAdvisorEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.WATER
     _attr_state_class = SensorStateClass.TOTAL
     _attr_native_unit_of_measurement = UnitOfVolume.GALLONS
+    _attr_suggested_display_precision = 1
     _attr_icon = "mdi:water-outline"
-    _attr_name = "Daily Usage"
+    _attr_name = "Daily usage"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -157,7 +159,7 @@ class MyWaterAdvisorLastReadingSensor(_MyWaterAdvisorEntity, SensorEntity):
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:clock-outline"
-    _attr_name = "Last Reading Time"
+    _attr_name = "Last reading"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -176,7 +178,7 @@ class MyWaterAdvisorMeterSerialSensor(_MyWaterAdvisorEntity, SensorEntity):
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:identifier"
-    _attr_name = "Serial Number"
+    _attr_name = "Serial number"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -197,7 +199,7 @@ class MyWaterAdvisorServiceAddressSensor(_MyWaterAdvisorEntity, SensorEntity):
     # history; opt-in only (Frenck's HACS review nit, PR #15920).
     _attr_entity_registry_enabled_default = False
     _attr_icon = "mdi:map-marker"
-    _attr_name = "Service Address"
+    _attr_name = "Service address"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -243,9 +245,9 @@ class MyWaterAdvisorForecastSensor(_MyWaterAdvisorEntity, SensorEntity):
     """The portal's own end-of-billing-cycle usage forecast, in gallons."""
 
     _attr_native_unit_of_measurement = UnitOfVolume.GALLONS
-    _attr_suggested_display_precision = 0
+    _attr_suggested_display_precision = 1
     _attr_icon = "mdi:chart-timeline-variant"
-    _attr_name = "Billing Cycle Forecast"
+    _attr_name = "Cycle usage forecast"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -274,7 +276,7 @@ class MyWaterAdvisorForecastedCostSensor(_MyWaterAdvisorEntity, SensorEntity):
     _attr_native_unit_of_measurement = "USD"
     _attr_suggested_display_precision = 2
     _attr_icon = "mdi:cash-multiple"
-    _attr_name = "Forecasted Cost"
+    _attr_name = "Cycle cost estimate"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -295,7 +297,8 @@ class MyWaterAdvisorAlertsSensor(_MyWaterAdvisorEntity, SensorEntity):
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_icon = "mdi:alert-circle-outline"
-    _attr_name = "Active Alerts"
+    _attr_suggested_display_precision = 0
+    _attr_name = "Active alerts"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -335,8 +338,9 @@ class MyWaterAdvisorBillingCycleUsageSensor(_MyWaterAdvisorEntity, SensorEntity)
     _attr_device_class = SensorDeviceClass.WATER
     _attr_state_class = SensorStateClass.TOTAL
     _attr_native_unit_of_measurement = UnitOfVolume.GALLONS
+    _attr_suggested_display_precision = 1
     _attr_icon = "mdi:calendar-range"
-    _attr_name = "Billing Cycle Usage"
+    _attr_name = "Billing cycle usage"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -367,9 +371,9 @@ class MyWaterAdvisorNeighborhoodAverageSensor(_MyWaterAdvisorEntity, SensorEntit
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_native_unit_of_measurement = UnitOfVolume.GALLONS
-    _attr_suggested_display_precision = 0
+    _attr_suggested_display_precision = 1
     _attr_icon = "mdi:home-group"
-    _attr_name = "Neighborhood Average Usage"
+    _attr_name = "Neighborhood average"
 
     def __init__(self, coordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator, entry)
@@ -401,6 +405,14 @@ class MyWaterAdvisorNeighborhoodAverageSensor(_MyWaterAdvisorEntity, SensorEntit
         }
 
 
+_INSIGHT_ICONS = {
+    "consecutive_hours": "mdi:timer-outline",
+    "overnight": "mdi:weather-night",
+    "average_7d": "mdi:calendar-week",
+    "average_30d": "mdi:calendar-month",
+}
+
+
 class InsightSensor(_MyWaterAdvisorEntity, SensorEntity):
     """A local historical metric."""
 
@@ -408,8 +420,14 @@ class InsightSensor(_MyWaterAdvisorEntity, SensorEntity):
         super().__init__(coordinator, entry)
         self._attr_unique_id = f"{stable_entry_id(entry)}_{key}"
         self._attr_translation_key = key
+        self._attr_icon = _INSIGHT_ICONS.get(key)
         self._attr_native_unit_of_measurement = unit
-        if key == "projected_monthly_cost":
+        if unit == UnitOfVolume.GALLONS:
+            self._attr_suggested_display_precision = 1
+        elif key == "consecutive_hours":
+            self._attr_suggested_display_precision = 0
+        elif key == "projected_monthly_cost":
+            self._attr_suggested_display_precision = 2
             self._attr_device_class = SensorDeviceClass.MONETARY
         elif key == "last_successful_sync":
             self._attr_device_class = SensorDeviceClass.TIMESTAMP

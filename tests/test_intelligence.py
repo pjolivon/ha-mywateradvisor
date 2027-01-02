@@ -721,3 +721,122 @@ async def test_partially_invalid_provider_days_unknown(setup):
         setup, "meter", NOW
     )
     assert details["billing_cycle_usage"] is None
+
+
+@pytest.mark.asyncio
+async def test_display_precision(setup):
+    entities = await poll(setup, rows(1.23456))
+    assert {
+        key: entity.suggested_display_precision
+        for key, entity in entities.items()
+        if isinstance(entity, sensor.SensorEntity)
+        and entity.suggested_display_precision is not None
+    } == {
+        "total_water": 1,
+        "daily_water": 1,
+        "billing_cycle_usage": 1,
+        "forecast": 1,
+        "neighborhood_average": 1,
+        "overnight": 1,
+        "average_7d": 1,
+        "average_30d": 1,
+        "forecasted_cost": 2,
+        "projected_monthly_cost": 2,
+        "alerts_count": 0,
+        "consecutive_hours": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_insight_icons(setup):
+    entities = await poll(setup, rows(1))
+    assert {
+        key: entity.icon for key, entity in entities.items()
+        if isinstance(entity, sensor.InsightSensor)
+    } == {
+        "consecutive_hours": "mdi:timer-outline",
+        "overnight": "mdi:weather-night",
+        "average_7d": "mdi:calendar-week",
+        "average_30d": "mdi:calendar-month",
+        "projected_monthly_cost": None,
+        "last_successful_sync": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_entity_labels(setup):
+    from custom_components.mywateradvisor import button, number, switch
+
+    entities = await poll(setup, [])
+    controls = []
+    for platform in (button, number, switch):
+        await platform.async_setup_entry(setup.hass, setup.config_entry, controls.extend)
+    entities.update({e.unique_id.removeprefix("entry_"): e for e in controls})
+    assert entities["water_price_per_gallon"].native_step == 0.00000001
+    assert entities["total_water"].device_info["name"] == "Water Meter"
+    assert {
+        key: entity.name for key, entity in entities.items() if not entity.translation_key
+    } == {
+        "total_water": "Total usage",
+        "daily_water": "Daily usage",
+        "last_reading_time": "Last reading",
+        "meter_serial": "Serial number",
+        "service_address": "Service address",
+        "debug": "Debug",
+        "forecast": "Cycle usage forecast",
+        "forecasted_cost": "Cycle cost estimate",
+        "alerts_count": "Active alerts",
+        "billing_cycle_usage": "Billing cycle usage",
+        "neighborhood_average": "Neighborhood average",
+        "leak_alert": "Leak alert",
+        "billing_cycle_limit": "Billing cycle limit",
+        "water_price_per_gallon": "Price per gallon",
+        "vacation_mode": "Vacation mode",
+        "resync_statistics": "Resync statistics",
+    }
+
+
+def test_insight_and_options_labels():
+    import json
+    from pathlib import Path
+
+    strings = json.loads(Path(sensor.__file__).with_name("strings.json").read_text())
+    assert {
+        key: details["name"]
+        for platform in strings["entity"].values()
+        for key, details in platform.items()
+    } == {
+        "consecutive_hours": "Consecutive usage hours",
+        "overnight": "Overnight usage",
+        "average_7d": "7-day daily average",
+        "average_30d": "30-day daily average",
+        "projected_monthly_cost": "Monthly cost estimate",
+        "last_successful_sync": "Last successful sync",
+        "api_health": "API health",
+        "source_stale": "Stale data",
+        "potential_leak": "Potential leak (hourly)",
+        "abnormal_usage": "Abnormal usage yesterday",
+    }
+    assert strings["options"]["step"]["init"]["data"] == {
+        "poll_minutes": "Poll interval (minutes)",
+        "irrigation": "Irrigation zones",
+        "soil_moisture": "Soil moisture sensor (%)",
+    }
+
+
+def test_service_labels():
+    from pathlib import Path
+
+    import yaml
+
+    services = yaml.safe_load(Path(sensor.__file__).with_name("services.yaml").read_text())
+    for key, service in services.items():
+        assert service["name"] == key.replace("_", " ").capitalize()
+        for field, details in service["fields"].items():
+            assert details["name"] == {
+                "device_id": "Water meter account",
+                "start_date": "Start date",
+                "end_date": "End date",
+                "daily_limit": "Daily limit",
+                "vacation_id": "Vacation ID",
+            }[field]
