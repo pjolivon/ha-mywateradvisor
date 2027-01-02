@@ -4,12 +4,16 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.models import StatisticData, StatisticMeanType, StatisticMetaData
+from homeassistant.components.recorder.models import (
+    StatisticData,
+    StatisticMeanType,
+    StatisticMetaData,
+)
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
@@ -196,7 +200,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             if parsed_ts.tzinfo is None:
                 # Migrate a baseline saved before dateTime values were
                 # normalized to UTC.
-                parsed_ts = parsed_ts.replace(tzinfo=timezone.utc)
+                parsed_ts = parsed_ts.replace(tzinfo=UTC)
             self._last_processed = parsed_ts
         self._water_price_per_gallon = stored.get("water_price_per_gallon", DEFAULT_WATER_PRICE_PER_GALLON)
 
@@ -257,7 +261,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         recorder-internals surprise here (e.g. get_last_statistics returning
         "start" as a raw Unix timestamp instead of a datetime, depending on
         HA version) must never take down the core water-total tracking.
-        Failures are logged at WARNING with a traceback so a regression here
+        Failures are logged at WARNING by exception type so a regression here
         is visible — the previous DEBUG log hid a missing get_instance import
         for an entire release.
         """
@@ -316,10 +320,8 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             return running_sum
         except Exception as err:  # noqa: BLE001 - recorder internals; never fail the poll over this
             _LOGGER.warning(
-                "MyWaterAdvisor: statistics import for %s failed (non-fatal): %s",
-                statistic_id,
-                err,
-                exc_info=True,
+                "MyWaterAdvisor: statistics import failed (non-fatal): %s",
+                type(err).__name__,
             )
 
     async def _async_baseline_sum(
@@ -424,7 +426,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
                 2,
             )
         except Exception as err:  # noqa: BLE001 - recorder internals; never fail the poll over this
-            _LOGGER.debug("MyWaterAdvisor: billing cycle reconciliation failed (non-fatal): %s", err)
+            _LOGGER.debug("MyWaterAdvisor: billing cycle reconciliation failed (non-fatal): %s", type(err).__name__)
             return {}
 
         delta = round(billing_cycle_usage - hourly_cycle_usage, 2)
@@ -492,12 +494,12 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         """Publish optional data without another hourly fetch or statistics import."""
         try:
             meter_id = await self.client.async_get_meter_id()
-            details = await self._async_fetch_details(meter_id, datetime.now(timezone.utc))
+            details = await self._async_fetch_details(meter_id, datetime.now(UTC))
         except ConfigEntryAuthFailed as err:
             self.async_set_update_error(err)
             entry.async_start_reauth_if_available(self.hass)
-        except Exception:
-            _LOGGER.exception("MyWaterAdvisor: initial optional data fetch failed")
+        except Exception as err:  # noqa: BLE001 - keep optional setup failures non-fatal
+            _LOGGER.error("MyWaterAdvisor: initial optional data fetch failed: %s", type(err).__name__)
         else:
             self.async_set_updated_data({**self.data, **details})
         finally:
@@ -519,7 +521,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             except MyWaterAdvisorAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except MyWaterAdvisorError as err:
-                _LOGGER.debug("MyWaterAdvisor: %s fetch failed (non-fatal): %s", label, err)
+                _LOGGER.debug("MyWaterAdvisor: %s fetch failed (non-fatal): %s", label, type(err).__name__)
                 return label, None
             finally:
                 _LOGGER.debug("MyWaterAdvisor: %s fetch took %.3fs", label, monotonic() - started)
@@ -543,7 +545,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             # _ensure_meter_info() (called by async_get_meter_id) already caches
             # the meter object — grab it instead of fetching again.
             self.meter_info = self.client._meter_info or {}
-            end = datetime.now(timezone.utc)
+            end = datetime.now(UTC)
             # Normally just LOOKBACK days back. But widen back to
             # `_last_processed` (capped at INITIAL_BACKFILL_LOOKBACK so a very
             # long outage doesn't balloon the request) whenever the gap since
@@ -642,9 +644,22 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             )),
         )
 
-        alerts = optional.get("alerts") or []
-        if not isinstance(alerts, list):
-            alerts = []
+        # Only a validated list (including []) can establish current alert state.
+        alerts = optional.get("alerts")
+        alerts_fresh = isinstance(alerts, list) and all(
+            isinstance(item, dict)
+            and isinstance(item.get("alertTypeName"), str)
+            and item["alertTypeName"].strip()
+            # This optional field is published in both alert entities.
+            and (item.get("alertTime") is None or isinstance(item["alertTime"], str))
+            for item in alerts
+        )
+        previous = self.data or {}
+        if alerts_fresh:
+            alerts_last_success = datetime.now(UTC).isoformat()
+        else:
+            alerts = previous.get("alerts")
+            alerts_last_success = previous.get("alerts_last_success")
 
         forecast_raw = optional.get("forecast")
         forecast_gallons = (
@@ -685,7 +700,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
         if billing_cycle_start:
             started = monotonic()
             try:
-                cycle_start_dt = datetime.fromisoformat(billing_cycle_start).replace(tzinfo=timezone.utc)
+                cycle_start_dt = datetime.fromisoformat(billing_cycle_start).replace(tzinfo=UTC)
                 daily_rows = await self.client.async_get_daily_consumption(cycle_start_dt, end)
                 daily_readings = daily_rows if isinstance(daily_rows, list) else daily_rows.get("data", [])
                 billing_cycle_usage = round(
@@ -697,7 +712,7 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
             except MyWaterAdvisorAuthError as err:
                 raise ConfigEntryAuthFailed(str(err)) from err
             except (MyWaterAdvisorError, ValueError, KeyError) as err:
-                _LOGGER.debug("MyWaterAdvisor: billing cycle usage fetch failed (non-fatal): %s", err)
+                _LOGGER.debug("MyWaterAdvisor: billing cycle usage fetch failed (non-fatal): %s", type(err).__name__)
             finally:
                 _LOGGER.debug(
                     "MyWaterAdvisor: billing usage and reconciliation took %.3fs",
@@ -711,6 +726,8 @@ class MyWaterAdvisorCoordinator(DataUpdateCoordinator):
 
         return {
             "alerts": alerts,
+            "alerts_stale": not alerts_fresh,
+            "alerts_last_success": alerts_last_success,
             "forecast_gallons": forecast_gallons,
             "vacations": my_vacations,
             "billing_cycle_start": billing_cycle_start,
