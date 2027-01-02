@@ -25,5 +25,64 @@
       "already_configured": "This account is already configured.",
       "reauth_successful": "Re-authentication was successful."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Polling and historical context",
+        "description": "Optional sources use local Recorder history for the last completed portal hour. They never change leak indications.",
+        "data": {
+          "poll_minutes": "Poll interval in minutes (30–360)",
+          "irrigation": "Rain Bird or other irrigation zones",
+          "soil_moisture": "Soil moisture sensor (%)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "consecutive_hours": {
+        "name": "Consecutive hours of reported use"
+      },
+      "overnight": {
+        "name": "Overnight usage"
+      },
+      "average_7d": {
+        "name": "7-day average daily usage"
+      },
+      "average_30d": {
+        "name": "30-day average daily usage"
+      },
+      "projected_monthly_cost": {
+        "name": "Projected monthly cost"
+      },
+      "last_successful_sync": {
+        "name": "Last successful sync"
+      }
+    },
+    "binary_sensor": {
+      "api_health": {
+        "name": "API health"
+      },
+      "source_stale": {
+        "name": "Source stale"
+      },
+      "potential_leak": {
+        "name": "Potential leak (hourly pattern)"
+      },
+      "abnormal_usage": {
+        "name": "Abnormal usage yesterday"
+      }
+    }
+  },
+  "issues": {
+    "api_failure": {
+      "title": "MyWaterAdvisor poll failed",
+      "description": "Check connectivity and portal availability. A successful poll clears this warning. Check the portal directly for alerts while updates are unavailable."
+    },
+    "source_stale": {
+      "title": "MyWaterAdvisor hourly data is missing or delayed",
+      "description": "No usable completed hour was returned or coverage is at least 24 hours behind. Check portal history and the Home Assistant time zone. Recent coverage clears this warning. Contact your utility if the delay persists."
+    }
   }
 }

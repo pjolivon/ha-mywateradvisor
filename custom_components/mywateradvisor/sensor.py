@@ -26,6 +26,12 @@ async def async_setup_entry(
     coordinator = hass.data[DOMAIN][entry.entry_id]
     async_add_entities(
         [
+            InsightSensor(coordinator, entry, "consecutive_hours", "h"),
+            InsightSensor(coordinator, entry, "overnight", UnitOfVolume.GALLONS),
+            InsightSensor(coordinator, entry, "average_7d", UnitOfVolume.GALLONS),
+            InsightSensor(coordinator, entry, "average_30d", UnitOfVolume.GALLONS),
+            InsightSensor(coordinator, entry, "projected_monthly_cost", "USD"),
+            InsightSensor(coordinator, entry, "last_successful_sync", None),
             MyWaterAdvisorTotalSensor(coordinator, entry),
             MyWaterAdvisorDailySensor(coordinator, entry),
             MyWaterAdvisorLastReadingSensor(coordinator, entry),
@@ -72,12 +78,11 @@ class _MyWaterAdvisorEntity(CoordinatorEntity):
 class MyWaterAdvisorTotalSensor(_MyWaterAdvisorEntity, SensorEntity):
     """Running lifetime total of real water consumption, in gallons.
 
-    This entity's live state is a monotonic counter, so it stays
-    ``total_increasing`` and lets HA's recorder compile its long-term
-    statistics natively from the entity's recorded state history. The
+    A portal correction can lower the total. Use TOTAL without last_reset
+    so HA records the signed change instead of inferring a meter reset. The
     integration deliberately does NOT manually import into this same
     statistic_id: ``async_import_statistics`` writes straight into the
-    long-term ``statistics`` table, but HA's own total_increasing compiler
+    long-term ``statistics`` table, but HA's own statistics compiler
     tracks continuity via ``statistics_short_term`` — with no bridging
     short-term rows it independently restarts the series at sum=0, decoupled
     from live state. That collision silently corrupted the Energy dashboard
@@ -96,7 +101,7 @@ class MyWaterAdvisorTotalSensor(_MyWaterAdvisorEntity, SensorEntity):
     """
 
     _attr_device_class = SensorDeviceClass.WATER
-    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+    _attr_state_class = SensorStateClass.TOTAL
     _attr_native_unit_of_measurement = UnitOfVolume.GALLONS
     _attr_icon = "mdi:water"
     _attr_name = "Total Usage"
@@ -147,7 +152,7 @@ class MyWaterAdvisorDailySensor(_MyWaterAdvisorEntity, SensorEntity):
 
 
 class MyWaterAdvisorLastReadingSensor(_MyWaterAdvisorEntity, SensorEntity):
-    """Timestamp of the most recent real (non-estimated) meter reading."""
+    """Start of the latest completed, usable hour reported by the portal."""
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -394,3 +399,40 @@ class MyWaterAdvisorNeighborhoodAverageSensor(_MyWaterAdvisorEntity, SensorEntit
             "month": entry.get("Month"),
             "year": entry.get("Year"),
         }
+
+
+class InsightSensor(_MyWaterAdvisorEntity, SensorEntity):
+    """A local historical metric."""
+
+    def __init__(self, coordinator, entry, key, unit):
+        super().__init__(coordinator, entry)
+        self._attr_unique_id = f"{stable_entry_id(entry)}_{key}"
+        self._attr_translation_key = key
+        self._attr_native_unit_of_measurement = unit
+        if key == "projected_monthly_cost":
+            self._attr_device_class = SensorDeviceClass.MONETARY
+        elif key == "last_successful_sync":
+            self._attr_device_class = SensorDeviceClass.TIMESTAMP
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+
+    @property
+    def available(self):
+        return self.translation_key == "last_successful_sync" or super().available
+
+    @property
+    def native_value(self):
+        if self.translation_key == "projected_monthly_cost":
+            gallons = self.coordinator.data["projected_monthly_gallons"]
+            return (
+                round(gallons * self.coordinator.water_price_per_gallon, 2)
+                if gallons is not None
+                else None
+            )
+        return self.coordinator.data.get(self.translation_key)
+
+    @property
+    def extra_state_attributes(self):
+        if self.translation_key == "consecutive_hours":
+            data = self.coordinator.data
+            return {"interval_start": data["last_reading_time"], **data["context"]}
+        return None

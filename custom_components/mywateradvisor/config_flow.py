@@ -5,17 +5,19 @@ import logging
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant import config_entries
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import (
+    EntitySelector,
+    EntitySelectorConfig,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
 from .api import MyWaterAdvisorAuthError, MyWaterAdvisorClient, MyWaterAdvisorError
-from .const import CONF_EMAIL, CONF_PASSWORD, DOMAIN
+from .const import CONF_EMAIL, CONF_PASSWORD, DEFAULT_POLL, DOMAIN, MAX_POLL, MIN_POLL
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,6 +35,11 @@ class MyWaterAdvisorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for MyWaterAdvisor."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return WaterOptionsFlow()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
         errors: dict[str, str] = {}
@@ -52,7 +59,7 @@ class MyWaterAdvisorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "auth"
             except MyWaterAdvisorError:
                 errors["base"] = "cannot_connect"
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.exception("Unexpected error validating MyWaterAdvisor credentials")
                 errors["base"] = "unknown"
             else:
@@ -79,7 +86,7 @@ class MyWaterAdvisorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors["base"] = "auth"
             except MyWaterAdvisorError:
                 errors["base"] = "cannot_connect"
-            except Exception:  # noqa: BLE001
+            except Exception:
                 _LOGGER.exception("Unexpected error validating MyWaterAdvisor credentials")
                 errors["base"] = "unknown"
             else:
@@ -99,4 +106,33 @@ class MyWaterAdvisorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
             description_placeholders={"email": reauth_entry.data[CONF_EMAIL]},
+        )
+
+
+class WaterOptionsFlow(config_entries.OptionsFlowWithReload):
+    """Reload with the selected cadence and local recorder sources."""
+
+    async def async_step_init(self, user_input=None):
+        schema = vol.Schema(
+            {
+                vol.Required("poll_minutes", default=DEFAULT_POLL): vol.All(
+                    vol.Coerce(int), vol.Range(min=MIN_POLL, max=MAX_POLL)
+                ),
+                vol.Optional("irrigation"): EntitySelector(
+                    EntitySelectorConfig(
+                        domain=["switch", "binary_sensor", "valve"], multiple=True
+                    )
+                ),
+                vol.Optional("soil_moisture"): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+            }
+        )
+        if user_input is not None:
+            return self.async_create_entry(title="", data=schema(user_input))
+        return self.async_show_form(
+            step_id="init",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, self.config_entry.options
+            ),
         )
