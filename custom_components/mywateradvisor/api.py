@@ -10,16 +10,23 @@ import json
 import logging
 import re
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 
 import aiohttp
 
-from .const import BASE_URL, KNOWN_APP_ID_FALLBACK, PORTAL_ROOT_URL, VACATION_DEFAULT_DAILY_LIMIT_GALLONS
+from .const import (
+    BASE_URL,
+    KNOWN_APP_ID_FALLBACK,
+    PORTAL_ROOT_URL,
+    VACATION_DEFAULT_DAILY_LIMIT_GALLONS,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 _TIMEOUT = aiohttp.ClientTimeout(total=30)
 _RETRY_COUNT = 2
+_TRANSIENT_STATUSES = (408, 429, 500, 502, 503, 504)
 _RETRY_BACKOFF = 2  # seconds between retries
 _APP_ID_RE = re.compile(r'app:\s*"([0-9a-fA-F-]{36})"')
 _SCRIPT_SRC_RE = re.compile(r'<script[^>]+src="([^"]+\.js)"')
@@ -30,7 +37,28 @@ class MyWaterAdvisorError(Exception):
 
 
 class MyWaterAdvisorAuthError(MyWaterAdvisorError):
-    """Raised when login fails."""
+    """Raised only for explicit authorization failures."""
+
+
+class _TransientLoginError(MyWaterAdvisorError):
+    """Let the caller decide whether its operation can be retried."""
+
+    def __init__(self, message: str, delay: float = _RETRY_BACKOFF) -> None:
+        super().__init__(message)
+        self.delay = delay
+
+
+def _retry_delay(value: str | None) -> float:
+    """Accept delta seconds or HTTP dates without blocking a poll indefinitely."""
+    if not value:
+        return _RETRY_BACKOFF
+    try:
+        if value.isdecimal():
+            return min(int(value), 30)
+        seconds = (parsedate_to_datetime(value) - datetime.now(UTC)).total_seconds()
+        return max(0, min(seconds, 30))
+    except (TypeError, ValueError, OverflowError):
+        return _RETRY_BACKOFF
 
 
 async def _safe_json(resp: aiohttp.ClientResponse):
@@ -73,6 +101,9 @@ class MyWaterAdvisorClient:
         self._email = email
         self._password = password
         self._token: str | None = None
+        self._login_lock = asyncio.Lock()
+        self._generation = 0
+        self._auth_failed = False
         self._app_id: str | None = None
         self._meter_id: str | None = None
         self._meter_info: dict | None = None
@@ -83,6 +114,20 @@ class MyWaterAdvisorClient:
         return self._app_id
 
     async def async_login(self) -> str:
+        async with self._login_lock:
+            if self._token is None:
+                # Reauthentication creates a new client with new credentials.
+                if self._auth_failed:
+                    raise MyWaterAdvisorAuthError("Authentication required")
+                try:
+                    self._token = await self._login()
+                except MyWaterAdvisorAuthError:
+                    self._auth_failed = True
+                    raise
+                self._generation += 1
+            return self._token
+
+    async def _login(self) -> str:
         app_id = await self._get_app_id()
         payload = {
             "email": self._email,
@@ -95,76 +140,76 @@ class MyWaterAdvisorClient:
         headers = {"x-app-id": app_id, "Content-Type": "application/json"}
         try:
             async with self._session.post(
-                f"{BASE_URL}/consumer/login", json=payload, headers=headers, timeout=_TIMEOUT
+                f"{BASE_URL}/consumer/login", json=payload, headers=headers,
+                timeout=_TIMEOUT, allow_redirects=False,
             ) as resp:
                 if resp.status in (401, 403):
                     raise MyWaterAdvisorAuthError("Invalid email or password")
-                resp.raise_for_status()
+                if resp.status in _TRANSIENT_STATUSES:
+                    raise _TransientLoginError(
+                        f"Login failed (HTTP {resp.status})",
+                        _retry_delay(resp.headers.get("Retry-After")),
+                    )
+                if not 200 <= resp.status < 300:
+                    raise MyWaterAdvisorError(f"Login failed (HTTP {resp.status})")
                 data = await resp.json()
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise MyWaterAdvisorError(f"Login request failed: {err}") from err
+        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
+            raise MyWaterAdvisorError("Secure connection failed") from None
+        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
+            raise _TransientLoginError("Login connection interrupted") from None
+        except (aiohttp.ClientError, ValueError):
+            raise MyWaterAdvisorError("Login request failed") from None
 
-        token = data.get("token")
-        if not token:
-            raise MyWaterAdvisorAuthError("Login response did not include a token")
-        self._token = token
+        token = data.get("token") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token.strip():
+            raise MyWaterAdvisorError("Login response did not include a valid token")
         return token
 
-    async def _authed_headers(self) -> dict[str, str]:
-        if self._token is None:
-            await self.async_login()
-        app_id = await self._get_app_id()
-        return {"x-app-id": app_id, "x-access-token": self._token}
-
     async def _request(self, method: str, path: str, json_body=None):
-        """Send a request to the portal API with automatic retry on timeout.
-
-        The 401/403 path already retries once with a fresh login token.
-        On top of that, transient network errors (TimeoutError, ClientError)
-        get up to _RETRY_COUNT additional attempts with a backoff delay —
-        so a single slow portal response no longer takes down the whole poll.
-        """
-        last_err: Exception | None = None
-        for attempt in range(1 + _RETRY_COUNT):
+        """Keep a single auth refresh budget across all transient GET retries."""
+        remaining = _RETRY_COUNT if method == "GET" else 0
+        refreshed = False
+        while True:
+            delay = _RETRY_BACKOFF
             try:
-                return await self._do_request(method, path, json_body)
-            except MyWaterAdvisorAuthError:
-                raise
-            except MyWaterAdvisorError as err:
-                last_err = err
-                if attempt < _RETRY_COUNT:
-                    _LOGGER.debug(
-                        "MyWaterAdvisor: request %s %s attempt %d failed (retrying in %ss): %s",
-                        method, path, attempt + 1, _RETRY_BACKOFF, err,
-                    )
-                    await asyncio.sleep(_RETRY_BACKOFF)
-        raise last_err  # type: ignore[return-value]  # last_err is always set after a retry loop
+                token = await self.async_login()
+                generation = self._generation
+                headers = {"x-app-id": await self._get_app_id(), "x-access-token": token}
+                async with self._session.request(
+                    method, f"{BASE_URL}{path}", headers=headers, json=json_body,
+                    timeout=_TIMEOUT, allow_redirects=False,
+                ) as resp:
+                    status = resp.status
+                    if status in (401, 403):
+                        # A late response must not invalidate another task's new login.
+                        if generation == self._generation:
+                            self._token = None
+                            if refreshed:
+                                self._auth_failed = True
+                        if refreshed or method != "GET":
+                            raise MyWaterAdvisorAuthError("Authorization rejected")
+                        refreshed = True
+                        continue
+                    if 200 <= status < 300:
+                        return await _safe_json(resp)
+                    failure = f"Portal request failed (HTTP {status})"
+                    if status not in _TRANSIENT_STATUSES:
+                        raise MyWaterAdvisorError(failure)
+                    delay = _retry_delay(resp.headers.get("Retry-After"))
+            except _TransientLoginError as err:
+                failure, delay = str(err), err.delay
+            except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
+                raise MyWaterAdvisorError("Secure connection failed") from None
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, TimeoutError):
+                failure = "Portal connection interrupted"
+            except (aiohttp.ClientError, ValueError):
+                raise MyWaterAdvisorError("Portal request failed") from None
 
-    async def _do_request(self, method: str, path: str, json_body=None):
-        headers = await self._authed_headers()
-        url = f"{BASE_URL}{path}"
-        try:
-            async with self._session.request(
-                method, url, headers=headers, json=json_body, timeout=_TIMEOUT
-            ) as resp:
-                if resp.status in (401, 403):
-                    self._token = None
-                    headers = await self._authed_headers()
-                    async with self._session.request(
-                        method, url, headers=headers, json=json_body, timeout=_TIMEOUT
-                    ) as retry:
-                        if retry.status >= 400:
-                            body = await retry.text()
-                            raise MyWaterAdvisorError(
-                                f"Request to {path} failed: {retry.status} {body}"
-                            )
-                        return await _safe_json(retry)
-                if resp.status >= 400:
-                    body = await resp.text()
-                    raise MyWaterAdvisorError(f"Request to {path} failed: {resp.status} {body}")
-                return await _safe_json(resp)
-        except (aiohttp.ClientError, TimeoutError) as err:
-            raise MyWaterAdvisorError(f"Request to {path} failed: {err}") from err
+            if not remaining:
+                raise MyWaterAdvisorError(failure)
+            remaining -= 1
+            _LOGGER.debug("%s; retrying read in %ss", failure, delay)
+            await asyncio.sleep(delay)
 
     async def async_get_meters(self):
         return await self._request("GET", "/consumer/meters")
@@ -182,8 +227,8 @@ class MyWaterAdvisorClient:
         else:
             items = []
 
-        if not items:
-            raise MyWaterAdvisorError(f"No meters found in response: {data}")
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            raise MyWaterAdvisorError("No valid meter found in response")
 
         self._meter_info = items[0]
         return self._meter_info
@@ -205,9 +250,7 @@ class MyWaterAdvisorClient:
                 self._meter_id = meter[key]
                 return self._meter_id
 
-        raise MyWaterAdvisorError(
-            f"Could not find a meter id field. Meter object keys: {list(meter.keys())}"
-        )
+        raise MyWaterAdvisorError("No meter ID found in response")
 
     async def async_get_hourly_consumption(self, start: datetime, end: datetime):
         meter_id = await self.async_get_meter_id()

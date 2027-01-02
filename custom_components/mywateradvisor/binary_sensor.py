@@ -1,7 +1,10 @@
 """Binary sensor platform for MyWaterAdvisor."""
 from __future__ import annotations
 
-from homeassistant.components.binary_sensor import BinarySensorDeviceClass, BinarySensorEntity
+from homeassistant.components.binary_sensor import (
+    BinarySensorDeviceClass,
+    BinarySensorEntity,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -30,7 +33,7 @@ class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
 
     @property
     def is_on(self) -> bool | None:
-        if "alerts" not in (self.coordinator.data or {}):
+        if (self.coordinator.data or {}).get("alerts_stale", True):
             return None
         alerts = self.coordinator.data.get("alerts") or []
         return any(
@@ -39,7 +42,8 @@ class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        alerts = (self.coordinator.data or {}).get("alerts") or []
+        data = self.coordinator.data or {}
+        alerts = data.get("alerts") or []
         # Only type + time: raw portal records carry the service address and
         # meter serial (Frenck's HACS review nit, PR #15920). Same shape as
         # the Alerts Count sensor.
@@ -48,4 +52,8 @@ class MyWaterAdvisorLeakAlertSensor(_MyWaterAdvisorEntity, BinarySensorEntity):
             for a in alerts
             if isinstance(a, dict) and "leak" in (a.get("alertTypeName") or "").lower()
         ]
-        return {"leak_alerts": leaks}
+        return {
+            "alerts_stale": data.get("alerts_stale", True),
+            "alerts_last_success": data.get("alerts_last_success"),
+            "leak_alerts": leaks,
+        }

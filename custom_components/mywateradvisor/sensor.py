@@ -3,7 +3,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
+from homeassistant.components.sensor import (
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfVolume
 from homeassistant.core import HomeAssistant
@@ -294,14 +298,17 @@ class MyWaterAdvisorAlertsSensor(_MyWaterAdvisorEntity, SensorEntity):
 
     @property
     def native_value(self) -> int | None:
-        if "alerts" not in (self.coordinator.data or {}):
+        if (self.coordinator.data or {}).get("alerts_stale", True):
             return None
         return len(self.coordinator.data.get("alerts") or [])
 
     @property
     def extra_state_attributes(self) -> dict:
-        alerts = (self.coordinator.data or {}).get("alerts") or []
+        data = self.coordinator.data or {}
+        alerts = data.get("alerts") or []
         return {
+            "alerts_stale": data.get("alerts_stale", True),
+            "alerts_last_success": data.get("alerts_last_success"),
             "alerts": [
                 {"type": a.get("alertTypeName"), "time": a.get("alertTime")}
                 for a in alerts

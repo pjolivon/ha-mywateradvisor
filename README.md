@@ -86,6 +86,12 @@ omitted, they apply to every configured MyWaterAdvisor account.
 | `mywateradvisor.cancel_vacation` | Cancel a vacation by ID, or the currently active one |
 | `mywateradvisor.clear_billing_cycle_limit` | Remove the configured consumption budget |
 
+## Reliability changes in 1.7.5
+
+A failed or malformed alert response now means **unknown**, not “no leak.” A valid empty list still means off and zero active alerts. Check `alerts_stale` and `alerts_last_success` before using cached alert details. In automations, test explicitly for `off` rather than treating any state other than `on` as safe.
+
+Parallel reads share a login refresh. Transient reads can retry twice, with a maximum delay of 30 seconds per retry. Writes are not replayed: after a timeout, check the portal before repeating a vacation or limit change. Errors no longer include raw provider response bodies.
+
 ## Known limitations
 
 - The portal's `avghouseholds` (Neighborhood Average) response shape is
